@@ -1,0 +1,202 @@
+name: firecrawl-selfhost
+
+# Self-hosted Firecrawl + SearXNG (+ optional local LLM via Ollama).
+# No paid APIs and no proxies are required.
+#
+#   Start:   ./scripts/setup.sh          (first time)
+#            docker compose up -d        (afterwards)
+#   With local LLM on the GPU:
+#            docker compose --profile llm up -d
+#
+# Security: self-hosted Firecrawl has NO API authentication. Ports are bound to
+# BIND_ADDR (127.0.0.1 by default). Only widen it on a trusted office network or
+# behind a VPN such as Tailscale/WireGuard. Never expose it to the internet.
+
+x-firecrawl-service: &firecrawl-service
+  image: ${FIRECRAWL_IMAGE:-ghcr.io/firecrawl/firecrawl:latest}
+  restart: unless-stopped
+  ulimits:
+    nofile:
+      soft: 65535
+      hard: 65535
+  networks:
+    - backend
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
+x-firecrawl-env: &firecrawl-env
+  REDIS_URL: redis://redis:6379
+  REDIS_RATE_LIMIT_URL: redis://redis:6379
+  PLAYWRIGHT_MICROSERVICE_URL: http://playwright-service:3000/scrape
+  POSTGRES_USER: ${POSTGRES_USER:-postgres}
+  POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+  POSTGRES_DB: ${POSTGRES_DB:-postgres}
+  POSTGRES_HOST: nuq-postgres
+  POSTGRES_PORT: 5432
+  NUM_WORKERS_PER_QUEUE: ${NUM_WORKERS_PER_QUEUE:-8}
+  CRAWL_CONCURRENT_REQUESTS: ${CRAWL_CONCURRENT_REQUESTS:-10}
+  MAX_CONCURRENT_JOBS: ${MAX_CONCURRENT_JOBS:-5}
+  BROWSER_POOL_SIZE: ${BROWSER_POOL_SIZE:-5}
+  # Search: SearXNG first; Firecrawl falls back to DuckDuckGo automatically.
+  SEARXNG_ENDPOINT: http://searxng:8080
+  SEARXNG_ENGINES: ${SEARXNG_ENGINES:-}
+  SEARXNG_CATEGORIES: ${SEARXNG_CATEGORIES:-general}
+  # Local LLM (optional, for /extract and JSON formats). Leave empty to disable.
+  OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-}
+  MODEL_NAME: ${MODEL_NAME:-}
+  # Optional proxy. Leave empty: everything goes out through the server's own IP.
+  PROXY_SERVER: ${PROXY_SERVER:-}
+  PROXY_USERNAME: ${PROXY_USERNAME:-}
+  PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+  BULL_AUTH_KEY: ${BULL_AUTH_KEY:?set BULL_AUTH_KEY in .env}
+  LOGGING_LEVEL: ${LOGGING_LEVEL:-INFO}
+
+services:
+  api:
+    <<: *firecrawl-service
+    environment:
+      <<: *firecrawl-env
+      HOST: 0.0.0.0
+      PORT: 3002
+      WORKER_PORT: 3005
+      NUQ_RABBITMQ_URL: amqp://rabbitmq:5672
+      HARNESS_STARTUP_TIMEOUT_MS: 60000
+      ENV: local
+    command: node dist/src/harness.js --start-docker
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${FIRECRAWL_PORT:-3002}:3002"
+    depends_on:
+      redis:
+        condition: service_started
+      playwright-service:
+        condition: service_started
+      searxng:
+        condition: service_started
+      rabbitmq:
+        condition: service_healthy
+      nuq-postgres:
+        condition: service_healthy
+    cpus: ${API_CPUS:-4.0}
+    mem_limit: ${API_MEM:-8g}
+
+  playwright-service:
+    image: ${PLAYWRIGHT_IMAGE:-ghcr.io/firecrawl/playwright-service:latest}
+    restart: unless-stopped
+    environment:
+      PORT: 3000
+      PROXY_SERVER: ${PROXY_SERVER:-}
+      PROXY_USERNAME: ${PROXY_USERNAME:-}
+      PROXY_PASSWORD: ${PROXY_PASSWORD:-}
+      # Skip images/video/fonts: faster pages, less bandwidth.
+      BLOCK_MEDIA: ${BLOCK_MEDIA:-true}
+      MAX_CONCURRENT_PAGES: ${CRAWL_CONCURRENT_REQUESTS:-10}
+    networks:
+      - backend
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cpus: ${PLAYWRIGHT_CPUS:-2.0}
+    mem_limit: ${PLAYWRIGHT_MEM:-4g}
+    tmpfs:
+      - /tmp/.cache:noexec,nosuid,size=1g
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  searxng:
+    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    restart: unless-stopped
+    environment:
+      SEARXNG_BASE_URL: http://searxng:8080/
+      SEARXNG_SECRET: ${SEARXNG_SECRET:?set SEARXNG_SECRET in .env}
+      # Bind IPv4 explicitly so SearXNG also starts on hosts without IPv6.
+      GRANIAN_HOST: 0.0.0.0
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    # Exposed on localhost so you can test searches directly:
+    #   curl 'http://127.0.0.1:8080/search?q=test&format=json'
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${SEARXNG_PORT:-8080}:8080"
+    networks:
+      - backend
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - SETGID
+      - SETUID
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: redis-server --bind 0.0.0.0
+    networks:
+      - backend
+
+  rabbitmq:
+    image: rabbitmq:3-management
+    restart: unless-stopped
+    command: rabbitmq-server
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_running"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    networks:
+      - backend
+
+  nuq-postgres:
+    image: ${NUQ_POSTGRES_IMAGE:-ghcr.io/firecrawl/nuq-postgres:latest}
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-postgres}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-postgres}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    volumes:
+      - nuq-data:/var/lib/postgresql/data
+    networks:
+      - backend
+
+  # Optional: local LLM on the office GPU. Start with --profile llm.
+  # Then set in .env:  OLLAMA_BASE_URL=http://ollama:11434/api  MODEL_NAME=qwen2.5:7b
+  ollama:
+    profiles: ["llm"]
+    image: ${OLLAMA_IMAGE:-ollama/ollama:latest}
+    restart: unless-stopped
+    volumes:
+      - ollama-models:/root/.ollama
+    networks:
+      - backend
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+networks:
+  backend:
+    driver: bridge
+
+volumes:
+  nuq-data:
+  ollama-models:

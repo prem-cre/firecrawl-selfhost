@@ -1,0 +1,53 @@
+# SearXNG config for Firecrawl's /search.
+# Starts from SearXNG's defaults and only overrides what Firecrawl needs.
+# Docs: https://docs.searxng.org/admin/settings/index.html
+
+use_default_settings: true
+
+general:
+  instance_name: "firecrawl-searxng"
+
+server:
+  # Set from the SEARXNG_SECRET environment variable (see .env).
+  secret_key: "overridden-by-SEARXNG_SECRET"
+  # Internal service: Firecrawl is the only client, so no bot limiter.
+  limiter: false
+  image_proxy: false
+  public_instance: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  # Firecrawl calls /search?format=json. JSON must be enabled or it gets 403.
+  formats:
+    - html
+    - json
+
+outgoing:
+  # Give up on a slow engine quickly; results from faster engines still return.
+  request_timeout: 3.0
+  max_request_timeout: 6.0
+  pool_connections: 100
+  pool_maxsize: 20
+  enable_http2: true
+
+# Spread queries across several engines, including independent indexes
+# (Mojeek, Brave), so a CAPTCHA on one engine does not stop search.
+# SearXNG automatically pauses an engine that starts failing.
+engines:
+  - name: google
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: brave
+    disabled: false
+  - name: mojeek
+    disabled: false
+  - name: startpage
+    disabled: false
+  - name: qwant
+    disabled: false
+  - name: wikipedia
+    disabled: false
