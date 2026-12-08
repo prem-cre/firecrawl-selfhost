@@ -75,6 +75,21 @@ Test SearXNG on its own:
 curl 'http://127.0.0.1:8080/search?q=test&format=json'
 ```
 
+## Reading results correctly
+
+- **Check `data.metadata.statusCode` and `data.metadata.error`, not only `success`.**
+  Firecrawl returns `"success": true` for many failed fetches (404s, blocked sites,
+  unreachable hosts) and puts the problem in `metadata`. Treat a page as usable only
+  when `statusCode` is 2xx and `markdown` is not empty.
+- **Private and internal addresses are refused** (`"Blocked insecure target URL ...
+  resolves to a private/internal address"`). This is Firecrawl's SSRF protection, so
+  nobody can use the scraper to reach machines inside your office network. It means
+  you cannot scrape intranet sites with it.
+- **URLs need a real domain ending** such as `.com` or `.in`, or an IP address.
+  `http://myserver/` is rejected as a bad request.
+- **JavaScript pages:** pass `"waitFor": 2000` (milliseconds) for pages that load
+  content after the first paint.
+
 ## Local LLM on the GPU (optional)
 
 1. In `.env` set `OLLAMA_BASE_URL=http://ollama:11434/api` and `MODEL_NAME=qwen2.5:7b`
@@ -147,15 +162,43 @@ For reproducible deploys, pin the image tags in `.env` instead of `latest`.
 | SearXNG returns HTTP 403 | JSON output is disabled. Check `search.formats` in `searxng/settings.yml` |
 | Logs | `docker compose logs -f api` (or `searxng`, `playwright-service`) |
 
-## Test status
+## Tests
 
-Tested on 2026-12-07 in a sandboxed Linux container (Docker 29.9, 4 cores, 16 GB):
+`./scripts/smoke-test.sh` is a quick check: one SearXNG search, one scrape, one search.
 
-- All six services started and stayed healthy.
-- `POST /v2/scrape` on example.com returned markdown.
-- `POST /v2/search` ran SearXNG and then the DuckDuckGo fallback, as designed. Both
-  returned no results only because the sandbox's network blocks the search engines.
-  Run `./scripts/smoke-test.sh` on the office server to confirm search there.
+`./tests/run.sh` is the full suite. It starts a small local "Acme Realty" test website
+and a fake SearXNG next to the stack, runs the checks below, then restores the normal
+stack:
+
+| Check | What it proves |
+|---|---|
+| Scrape a static page | Markdown, links and page title come back |
+| Main content only | Navigation and footer are stripped |
+| JavaScript page | Content added by JavaScript is captured (Playwright) |
+| 404 page and bad hostname | Errors are reported in `metadata` |
+| Map | All 6 pages found from the sitemap and links |
+| Crawl | All 6 pages crawled and converted |
+| Search and scrape | Search results come back with page content |
+| 30 parallel scrapes | All succeed under load |
+| JSON-LD | Structured data is available in the raw HTML |
+| Real site | example.com scrapes from the open internet |
+| Search fallback | With SearXNG working, empty or crashing, search still returns results |
+
+The test site uses the name `acmerealty.com` on a separate Docker network
+(`11.11.0.0/24`) so Firecrawl treats it as a public site. Nothing leaves the server.
+
+### Last results (2026-12-08, sandboxed Linux container, 4 cores, 16 GB)
+
+- `scripts/setup.sh` on a fresh clone: all services up and smoke test passed in 29 s.
+- `tests/run.sh`: 14 of 14 checks passed. Crawl of 6 pages: about 10 s. 30 parallel
+  scrapes: 2.5 s total, median 1.7 s each. JavaScript page: about 2.1 s.
+- Search fallback: correct in all three modes (SearXNG ok, empty, failing).
+- Real search: SearXNG answered through DuckDuckGo while the other engines were
+  unreachable in the sandbox, which shows its engine failover. Search with scraping
+  took 0.6–1.5 s for 5 results.
+- After `docker compose restart`, everything came back and scraping worked.
+- Not covered: Google, Bing and most real websites, because the sandbox's network
+  blocked them. Run `./tests/run.sh` on the office server to cover real-world sites.
 
 Built on [Firecrawl](https://github.com/firecrawl/firecrawl) (AGPL-3.0) and
 [SearXNG](https://github.com/searxng/searxng) (AGPL-3.0), used unmodified as published

@@ -1,0 +1,29 @@
+# Test fixtures: a local "Acme Realty" website and a fake SearXNG.
+# The site sits on a public-style test network (11.11.0.0/24) with the name
+# acmerealty.com, because Firecrawl refuses private/internal addresses (SSRF protection).
+# Used by tests/run.sh; never needed in production.
+services:
+  api:
+    networks: [backend, pubnet]
+    environment:
+      SEARXNG_ENDPOINT: ${TEST_SEARXNG_ENDPOINT:-http://searxng:8080}
+  playwright-service:
+    networks: [backend, pubnet]
+  testsite:
+    image: nginx:alpine
+    volumes: ["./tests/site:/usr/share/nginx/html:ro"]
+    networks:
+      backend: {}
+      pubnet:
+        ipv4_address: 11.11.0.10
+        aliases: [acmerealty.com, www.acmerealty.com]
+  mocksx:
+    image: python:3.12-alpine
+    command: ["python", "/app/app.py"]
+    volumes: ["./tests/mock-searxng:/app:ro"]
+    networks: [backend]
+networks:
+  pubnet:
+    ipam:
+      config:
+        - subnet: 11.11.0.0/24

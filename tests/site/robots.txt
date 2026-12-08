@@ -1,0 +1,3 @@
+User-agent: *
+Allow: /
+Sitemap: http://acmerealty.com/sitemap.xml
