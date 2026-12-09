@@ -208,6 +208,18 @@ stack:
 The test site uses the name `acmerealty.com` on a separate Docker network
 (`11.11.0.0/24`) so Firecrawl treats it as a public site. Nothing leaves the server.
 
+### Load, stress and resilience tools
+
+```bash
+python3 tests/resilience.py            # fault injection with a stub cloud (no credits spent)
+python3 tests/resilience.py --docker   # also stops/starts real services and checks recovery
+python3 tests/load.py --base http://127.0.0.1:3003 --ramp 10,50,100,250 -n 400 --mix static
+python3 tests/load.py --base http://127.0.0.1:3003 -c 10 --duration 240 --mix mixed   # soak
+```
+
+`load.py` only targets the local `acmerealty.com` fixture (start it with the test fixtures up). Run it with
+`CLOUD_FALLBACK=false` on the gateway so a test can never spend cloud credits.
+
 ### Last results (2026-12-08, sandboxed Linux container, 4 cores, 16 GB)
 
 - `scripts/setup.sh` on a fresh clone: all services up and smoke test passed in 29 s.

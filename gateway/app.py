@@ -16,7 +16,7 @@ BLOCK_RE = re.compile(
     r"temporarily blocked|permission to access|performing security verification", re.I)
 
 
-def classify(http, body, min_words=40):
+def classify(http, body, min_words=10):
     """Return why a local result needs the cloud fallback, or None if it is a usable answer."""
     data = body.get("data") or {}
     meta = data.get("metadata") or {}
@@ -48,7 +48,7 @@ def _safe(fn, body):
         return 599, {"success": False, "error": f"{type(e).__name__}: {e}"}
 
 
-def scrape_with_fallback(body, local, cloud, budget, min_words=40):
+def scrape_with_fallback(body, local, cloud, budget, min_words=10):
     http, res = _safe(local, body)
     reason = classify(http, res, min_words)
     status = ((res.get("data") or {}).get("metadata") or {}).get("statusCode")
@@ -59,7 +59,7 @@ def scrape_with_fallback(body, local, cloud, budget, min_words=40):
     if cloud is None:
         info["skipped"] = "cloud_disabled"
     elif not budget.take():
-        info["skipped"] = "budget_exhausted"
+        info["skipped"] = getattr(budget, "denied_reason", None) or "budget_exhausted"
     else:
         chttp, cres = _safe(cloud, body)
         creason = classify(chttp, cres, min_words)
@@ -72,7 +72,7 @@ def scrape_with_fallback(body, local, cloud, budget, min_words=40):
     return res
 
 
-def search_with_fallback(body, local_search, cloud_search, cloud_scrape, budget, min_words=40):
+def search_with_fallback(body, local_search, cloud_search, cloud_scrape, budget, min_words=10):
     http, res = _safe(local_search, body)
     web = (res.get("data") or {}).get("web") or []
     if not web:
@@ -80,7 +80,7 @@ def search_with_fallback(body, local_search, cloud_search, cloud_scrape, budget,
         if cloud_search is None:
             info["skipped"] = "cloud_disabled"
         elif not budget.take():
-            info["skipped"] = "budget_exhausted"
+            info["skipped"] = getattr(budget, "denied_reason", None) or "budget_exhausted"
         else:
             chttp, cres = _safe(cloud_search, body)
             if (cres.get("data") or {}).get("web"):
@@ -173,24 +173,32 @@ def with_retry(fn, sleep=time.sleep):
 
 
 class Pacer:
-    """Spaces calls so we stay under the cloud plan's per-minute rate limit."""
+    """Spaces calls so we stay under the cloud plan's per-minute rate limit.
+    wait(max_wait) returns False (without sleeping or using a slot) if the next slot is too far away."""
     def __init__(self, per_minute, clock=time.monotonic, sleep=time.sleep):
         self.interval, self.clock, self.sleep = 60.0 / per_minute, clock, sleep
         self.next_at, self.lock = 0.0, threading.Lock()
 
-    def wait(self):
+    def wait(self, max_wait=None):
         with self.lock:
             now = self.clock()
-            if now < self.next_at:
-                self.sleep(self.next_at - now)
-                now = self.next_at
-            self.next_at = now + self.interval
+            start = max(now, self.next_at)
+            if max_wait is not None and start - now > max_wait:
+                return False
+            self.next_at = start + self.interval
+        if start > now:
+            self.sleep(start - now)
+        return True
 
 
 class Budget:
     """Daily cap on cloud calls (each costs credits). Resets at midnight, kept in memory."""
     def __init__(self, limit):
         self.limit, self.used, self.day, self.lock = limit, 0, date.today(), threading.Lock()
+
+    def refund(self):
+        with self.lock:
+            self.used = max(0, self.used - 1)
 
     def take(self):
         with self.lock:
@@ -200,6 +208,34 @@ class Budget:
                 return False
             self.used += 1
             return True
+
+
+class CloudGate:
+    """Decides whether one more cloud call is allowed: daily cap first, then pacing."""
+    def __init__(self, budget, pacer, max_wait):
+        self.budget, self.pacer, self.max_wait, self._local = budget, pacer, max_wait, threading.local()
+
+    @property
+    def denied_reason(self):
+        return getattr(self._local, "reason", None)
+
+    @property
+    def used(self):
+        return self.budget.used
+
+    @property
+    def limit(self):
+        return self.budget.limit
+
+    def take(self):
+        if not self.budget.take():
+            self._local.reason = "budget_exhausted"
+            return False
+        if not self.pacer.wait(self.max_wait):
+            self.budget.refund()
+            self._local.reason = "cloud_busy"
+            return False
+        return True
 
 
 def _post(url, body, headers, timeout):
@@ -218,12 +254,13 @@ LOCAL_URL = os.environ.get("LOCAL_URL", "http://api:3002").rstrip("/")
 CLOUD_URL = os.environ.get("CLOUD_URL", "https://api.firecrawl.dev").rstrip("/")
 CLOUD_KEY = os.environ.get("FIRECRAWL_CLOUD_API_KEY", "")
 CLOUD_ON = os.environ.get("CLOUD_FALLBACK", "true").lower() == "true" and bool(CLOUD_KEY)
-MIN_WORDS = int(os.environ.get("MIN_WORDS", "40"))
+MIN_WORDS = int(os.environ.get("MIN_WORDS", "10"))
 PACER = Pacer(int(os.environ.get("CLOUD_RATE_PER_MIN", "8")))
+CLOUD_MAX_WAIT = float(os.environ.get("CLOUD_MAX_WAIT_S", "20"))
 API_KEY = os.environ.get("GATEWAY_API_KEY", "")
 MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", "1000000"))
 STATS = Stats()
-BUDGET = Budget(int(os.environ.get("CLOUD_DAILY_LIMIT", "100")))
+BUDGET = CloudGate(Budget(int(os.environ.get("CLOUD_DAILY_LIMIT", "100"))), PACER, CLOUD_MAX_WAIT)
 
 
 def local_call(path):
@@ -234,9 +271,13 @@ def cloud_call(path):
     if not CLOUD_ON:
         return None
     def call(body):
-        PACER.wait()
         return _post(CLOUD_URL + path, body, {"Authorization": f"Bearer {CLOUD_KEY}"}, 150)
     return with_retry(call)
+
+
+class Server(ThreadingHTTPServer):
+    request_queue_size = 256   # default is 5: bursts above ~50 clients were reset
+    daemon_threads = True
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -297,4 +338,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "3003"))
     print(f"gateway on :{port} local={LOCAL_URL} cloud_fallback={CLOUD_ON} auth={bool(API_KEY)} daily_limit={BUDGET.limit}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
+    Server(("0.0.0.0", port), Handler).serve_forever()

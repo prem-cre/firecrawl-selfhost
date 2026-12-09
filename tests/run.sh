@@ -20,6 +20,9 @@ echo "Gateway unit tests"
 python3 -m unittest tests/test_gateway.py 2>&1 | tail -3
 [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
 
+echo; echo "Gateway resilience (stub cloud: caps, 429 retry, bursts, cloud down)"
+python3 tests/resilience.py || rc=1
+
 # Start with the fake SearXNG so every search check in deeptest.py runs against the fixture,
 # not the real internet.
 export TEST_SEARXNG_ENDPOINT=http://mocksx:8080

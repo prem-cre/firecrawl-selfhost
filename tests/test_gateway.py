@@ -20,6 +20,7 @@ class Budget:
     def take(self):
         if self.n <= 0: return False
         self.n -= 1; return True
+    def refund(self): self.n += 1
 
 
 class ClassifyTests(unittest.TestCase):
@@ -38,6 +39,10 @@ class ClassifyTests(unittest.TestCase):
 
     def test_block_page_served_with_200_triggers_fallback(self):
         self.assertEqual(gw.classify(*ok(md="Access Denied. You don't have permission to access this server.")), "block_page")
+
+    def test_short_but_real_page_is_not_thin(self):
+        # a 15-word listing page is a legitimate answer; sending it to the paid cloud wastes credits
+        self.assertIsNone(gw.classify(*ok(md="Listing 1 Price: Rs 45 lakh. Area: 900 sq ft. Agent: Priya Shah. Back home Next listing")))
 
     def test_thin_200_triggers_fallback(self):
         self.assertEqual(gw.classify(*ok(md="Loading...")), "thin_content")
@@ -164,6 +169,11 @@ class HardeningTests(unittest.TestCase):
         self.assertFalse(gw.authorized({"Authorization": "Bearer nope"}, "s3cret"))
         self.assertFalse(gw.authorized({"Authorization": "s3cret"}, "s3cret"))
 
+    def test_server_can_queue_a_burst_of_connections(self):
+        # the stdlib default backlog of 5 dropped connections at 50+ concurrent clients in the stress test
+        self.assertGreaterEqual(gw.Server.request_queue_size, 128)
+        self.assertTrue(gw.Server.daemon_threads)
+
     def test_stats_count_each_outcome(self):
         st = gw.Stats()
         st.record("/v2/scrape", {"source": "local"})
@@ -177,6 +187,42 @@ class HardeningTests(unittest.TestCase):
         self.assertEqual(snap["cloud_skipped"], 1)
         self.assertEqual(snap["cloud_failed"], 1)
         self.assertEqual(snap["reasons"], {"status_403": 3})
+
+
+class CloudGateTests(unittest.TestCase):
+    def make_pacer(self, t):
+        slept = []
+        def sleep(x): slept.append(round(x, 2)); t[0] += x
+        return gw.Pacer(per_minute=6, clock=lambda: t[0], sleep=sleep), slept
+
+    def test_pacer_refuses_when_the_wait_would_exceed_the_limit(self):
+        t = [100.0]
+        pacer, slept = self.make_pacer(t)
+        self.assertTrue(pacer.wait(max_wait=5))      # first call is immediate
+        self.assertFalse(pacer.wait(max_wait=5))     # next slot is 10s away
+        self.assertEqual(slept, [])                  # it did not sleep
+        self.assertTrue(pacer.wait(max_wait=15))     # and the refusal did not use up the slot
+        self.assertEqual(slept, [10.0])
+
+    def test_gate_denies_when_budget_is_spent(self):
+        gate = gw.CloudGate(Budget(0), self.make_pacer([100.0])[0], max_wait=5)
+        self.assertFalse(gate.take())
+        self.assertEqual(gate.denied_reason, "budget_exhausted")
+
+    def test_gate_denies_when_cloud_is_busy_and_refunds_the_budget(self):
+        budget = Budget(5)
+        pacer, _ = self.make_pacer([100.0])
+        gate = gw.CloudGate(budget, pacer, max_wait=5)
+        self.assertTrue(gate.take())
+        self.assertFalse(gate.take())
+        self.assertEqual(gate.denied_reason, "cloud_busy")
+        self.assertEqual(budget.n, 4)                # only the one real call was charged
+
+    def test_scrape_reports_why_the_cloud_was_skipped(self):
+        gate = gw.CloudGate(Budget(5), self.make_pacer([100.0])[0], max_wait=5)
+        gate.take()                                   # use the free slot
+        out = gw.scrape_with_fallback({"url": "u"}, lambda b: blocked(), lambda b: ok(), gate)
+        self.assertEqual(out["_gateway"]["skipped"], "cloud_busy")
 
 
 if __name__ == "__main__":
