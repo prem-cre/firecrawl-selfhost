@@ -82,6 +82,33 @@ services:
     cpus: ${API_CPUS:-4.0}
     mem_limit: ${API_MEM:-8g}
 
+  # Gateway: same API as Firecrawl. Local stack first; blocked, broken or empty results are
+  # retried on the Firecrawl cloud API (needs FIRECRAWL_CLOUD_API_KEY). Optional but recommended.
+  gateway:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    command: ["python", "/app/app.py"]
+    volumes:
+      - ./gateway:/app:ro
+    environment:
+      LOCAL_URL: http://api:3002
+      FIRECRAWL_CLOUD_API_KEY: ${FIRECRAWL_CLOUD_API_KEY:-}
+      CLOUD_FALLBACK: ${CLOUD_FALLBACK:-true}
+      CLOUD_DAILY_LIMIT: ${CLOUD_DAILY_LIMIT:-100}
+      MIN_WORDS: ${MIN_WORDS:-40}
+      CLOUD_RATE_PER_MIN: ${CLOUD_RATE_PER_MIN:-8}
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:${GATEWAY_PORT:-3003}:3003"
+    depends_on:
+      - api
+    networks:
+      - backend
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
   playwright-service:
     image: ${PLAYWRIGHT_IMAGE:-ghcr.io/firecrawl/playwright-service:latest}
     restart: unless-stopped
@@ -122,7 +149,7 @@ services:
     # Exposed on localhost so you can test searches directly:
     #   curl 'http://127.0.0.1:8080/search?q=test&format=json'
     ports:
-      - "${BIND_ADDR:-127.0.0.1}:${SEARXNG_PORT:-8080}:8080"
+      - "${SEARXNG_BIND_ADDR:-127.0.0.1}:${SEARXNG_PORT:-8080}:8080"
     networks:
       - backend
     cap_drop:

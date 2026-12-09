@@ -24,17 +24,17 @@ check("metadata title", meta.get("title")=="Acme Realty - Home", meta.get("title
 # 2 JS-rendered page
 d,t=post("/v2/scrape",{"url":"http://acmerealty.com/js.html","formats":["markdown"],"waitFor":2000})
 md=(d.get("data") or {}).get("markdown","")
-check("JavaScript page rendered (Playwright)", "RENDERED" in md and "BY" in md, f"{t:.2f}s engine={((d.get('data') or {}).get('metadata') or {}).get('scrapeEngine')}")
+check("JavaScript page rendered (Playwright)", "RENDERED_BY_JS" in md.replace("\\",""), f"{t:.2f}s engine={((d.get('data') or {}).get('metadata') or {}).get('scrapeEngine')}")
 
 # 3 404 handling
 d,t=post("/v2/scrape",{"url":"http://acmerealty.com/nope.html","formats":["markdown"]})
 sc=((d.get("data") or {}).get("metadata") or {}).get("statusCode")
-check("404 reported", sc==404 or d.get("_status") in (400,404,500) , f"statusCode={sc} success={d.get('success')}")
+check("404 reported", sc==404, f"statusCode={sc} success={d.get('success')}")
 
 # 4 unreachable host: Firecrawl returns success=true with metadata.error set
 d,t=post("/v2/scrape",{"url":"http://doesnotexist.invalid/","formats":["markdown"],"timeout":15000})
 m=((d.get("data") or {}).get("metadata") or {})
-check("bad host reported in metadata.error", (not d.get("success")) or bool(m.get("error")), f"{t:.1f}s status={m.get('statusCode')}")
+check("bad host reported in metadata.error", bool(m.get("error")) or (not d.get("success")) and bool(d.get("error")), f"{t:.1f}s status={m.get('statusCode')}")
 
 # 5 map (sitemap + links)
 d,t=post("/v2/map",{"url":"http://acmerealty.com/"})
@@ -69,6 +69,6 @@ check("structured data (JSON-LD) available", "RealEstateAgent" in (d.get("data")
 
 # 10 real internet scrape
 d,t=post("/v2/scrape",{"url":"https://example.com","formats":["markdown"]})
-check("real site scrape (example.com)", d.get("success"), f"{t:.2f}s")
+check("real site scrape (example.com)", ((d.get("data") or {}).get("metadata") or {}).get("statusCode")==200 and "This domain is for use in documentation" in ((d.get("data") or {}).get("markdown") or ""), f"{t:.2f}s")
 print(f"\n{sum(o for _,o in res)}/{len(res)} passed")
 sys.exit(0 if all(o for _,o in res) else 1)

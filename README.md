@@ -5,7 +5,7 @@ page database: every request searches and fetches live.
 
 ```
 Your app / agent
-      │  HTTP (port 3002, local network only)
+      │  HTTP (port 3002, this server only by default)
       ▼
 Firecrawl API ──► search: SearXNG ──► (empty or error) ──► DuckDuckGo fallback
       │
@@ -75,6 +75,27 @@ Test SearXNG on its own:
 curl 'http://127.0.0.1:8080/search?q=test&format=json'
 ```
 
+## Cloud fallback gateway (optional, port 3003)
+
+The gateway has the same API as Firecrawl. Point your app at `http://127.0.0.1:3003` instead of
+`:3002`. Every request goes to the local stack first. Only when the local result is blocked
+(401, 403, 406, 429, a block page served with 200), broken, or empty is the same request sent to the
+Firecrawl cloud API. Each response carries a `_gateway` field saying who answered and why.
+
+```
+{"_gateway": {"source": "cloud", "reason": "status_403", "local_status": 403}, "data": {...}}
+```
+
+- **Set it up:** put `FIRECRAWL_CLOUD_API_KEY=...` in `.env` (never in git). Leave it empty to run local only.
+- **It costs credits.** `CLOUD_DAILY_LIMIT` (default 100) caps cloud calls per day, and
+  `CLOUD_RATE_PER_MIN` (default 8) keeps it under the plan's rate limit. A 429 is retried once.
+- **What never goes to the cloud:** 404s (the page really is missing), and Firecrawl's private-address
+  refusals. Good local results never use it.
+- **Search:** if local search returns nothing, the cloud search answers. Results whose scraped page
+  is a block page are re-scraped on the cloud (`_gateway.rescued_urls`).
+- **Check it:** `curl http://127.0.0.1:3003/health` shows the cap and today's usage.
+- Unit tests: `python3 -m unittest tests/test_gateway.py`
+
 ## Reading results correctly
 
 - **Check `data.metadata.statusCode` and `data.metadata.error`, not only `success`.**
@@ -113,7 +134,7 @@ docker compose up -d api
 Self-hosted Firecrawl has **no API keys or authentication**. Anyone who can reach port
 3002 can use it. Ports are bound to `127.0.0.1` by default. To call it from other office
 machines, set `BIND_ADDR` in `.env` to the server's LAN IP and keep it behind the office
-firewall or a VPN such as Tailscale or WireGuard. Never forward it to the internet.
+firewall or a VPN such as Tailscale or WireGuard. Never forward it to the internet. SearXNG has its own `SEARXNG_BIND_ADDR` (localhost by default) because it has no auth and no rate limit.
 
 ## Tuning
 

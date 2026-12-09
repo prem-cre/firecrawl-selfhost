@@ -24,8 +24,8 @@ PROFILE_ARGS=()
 if grep -q '^OLLAMA_BASE_URL=http' .env; then PROFILE_ARGS=(--profile llm); fi
 
 echo "Pulling images (first time takes a few minutes)..."
-docker compose "${PROFILE_ARGS[@]}" pull
-docker compose "${PROFILE_ARGS[@]}" up -d
+docker compose ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} pull
+docker compose ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} up -d
 
 if [ ${#PROFILE_ARGS[@]} -gt 0 ]; then
   MODEL=$(grep '^MODEL_NAME=' .env | cut -d= -f2-)
