@@ -131,5 +131,53 @@ class RateLimitTests(unittest.TestCase):
         self.assertEqual(slept, [10.0, 10.0])
 
 
+class HardeningTests(unittest.TestCase):
+    def test_valid_json_body_is_parsed(self):
+        self.assertEqual(gw.parse_body(b'{"url": "u"}', 1000), {"url": "u"})
+
+    def test_empty_body_is_an_empty_object(self):
+        self.assertEqual(gw.parse_body(b"", 1000), {})
+
+    def test_malformed_json_is_a_400(self):
+        with self.assertRaises(gw.HttpError) as cm:
+            gw.parse_body(b"not json", 1000)
+        self.assertEqual(cm.exception.code, 400)
+
+    def test_json_that_is_not_an_object_is_a_400(self):
+        with self.assertRaises(gw.HttpError) as cm:
+            gw.parse_body(b"[1, 2]", 1000)
+        self.assertEqual(cm.exception.code, 400)
+
+    def test_oversized_body_is_a_413(self):
+        with self.assertRaises(gw.HttpError) as cm:
+            gw.parse_body(b"{}", 1, declared_length=5000)
+        self.assertEqual(cm.exception.code, 413)
+
+    def test_no_key_configured_means_open(self):
+        self.assertTrue(gw.authorized({}, ""))
+
+    def test_correct_bearer_key_is_accepted(self):
+        self.assertTrue(gw.authorized({"Authorization": "Bearer s3cret"}, "s3cret"))
+
+    def test_missing_or_wrong_key_is_rejected(self):
+        self.assertFalse(gw.authorized({}, "s3cret"))
+        self.assertFalse(gw.authorized({"Authorization": "Bearer nope"}, "s3cret"))
+        self.assertFalse(gw.authorized({"Authorization": "s3cret"}, "s3cret"))
+
+    def test_stats_count_each_outcome(self):
+        st = gw.Stats()
+        st.record("/v2/scrape", {"source": "local"})
+        st.record("/v2/scrape", {"source": "cloud", "reason": "status_403"})
+        st.record("/v2/scrape", {"source": "local", "reason": "status_403", "skipped": "budget_exhausted"})
+        st.record("/v2/scrape", {"source": "local", "reason": "status_403", "cloud_failed": True})
+        snap = st.snapshot()
+        self.assertEqual(snap["requests"], 4)
+        self.assertEqual(snap["local"], 1)
+        self.assertEqual(snap["cloud_rescued"], 1)
+        self.assertEqual(snap["cloud_skipped"], 1)
+        self.assertEqual(snap["cloud_failed"], 1)
+        self.assertEqual(snap["reasons"], {"status_403": 3})
+
+
 if __name__ == "__main__":
     unittest.main()

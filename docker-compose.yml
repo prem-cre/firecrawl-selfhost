@@ -13,7 +13,7 @@ name: firecrawl-selfhost
 # behind a VPN such as Tailscale/WireGuard. Never expose it to the internet.
 
 x-firecrawl-service: &firecrawl-service
-  image: ${FIRECRAWL_IMAGE:-ghcr.io/firecrawl/firecrawl:latest}
+  image: ${FIRECRAWL_IMAGE:-ghcr.io/firecrawl/firecrawl@sha256:64c8cf0dd290e2c04dddb445a09de817b8e6c9f9104904a5791a11a9276a2180}
   restart: unless-stopped
   ulimits:
     nofile:
@@ -66,15 +66,21 @@ services:
       HARNESS_STARTUP_TIMEOUT_MS: 60000
       ENV: local
     command: node dist/src/harness.js --start-docker
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3002/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${FIRECRAWL_PORT:-3002}:3002"
     depends_on:
       redis:
-        condition: service_started
+        condition: service_healthy
       playwright-service:
         condition: service_started
       searxng:
-        condition: service_started
+        condition: service_healthy
       rabbitmq:
         condition: service_healthy
       nuq-postgres:
@@ -85,7 +91,7 @@ services:
   # Gateway: same API as Firecrawl. Local stack first; blocked, broken or empty results are
   # retried on the Firecrawl cloud API (needs FIRECRAWL_CLOUD_API_KEY). Optional but recommended.
   gateway:
-    image: python:3.12-alpine
+    image: python:3.12-alpine@sha256:f78d4aeebc7903c6a445e7480e2d765dc0f67e6d235564e66f1f556172e60612
     restart: unless-stopped
     command: ["python", "/app/app.py"]
     volumes:
@@ -97,10 +103,20 @@ services:
       CLOUD_DAILY_LIMIT: ${CLOUD_DAILY_LIMIT:-100}
       MIN_WORDS: ${MIN_WORDS:-40}
       CLOUD_RATE_PER_MIN: ${CLOUD_RATE_PER_MIN:-8}
+      GATEWAY_API_KEY: ${GATEWAY_API_KEY:-}
+      MAX_BODY_BYTES: ${MAX_BODY_BYTES:-1000000}
     ports:
       - "${BIND_ADDR:-127.0.0.1}:${GATEWAY_PORT:-3003}:3003"
     depends_on:
-      - api
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:3003/health',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    cpus: 1.0
+    mem_limit: 256m
     networks:
       - backend
     logging:
@@ -110,7 +126,7 @@ services:
         max-file: "2"
 
   playwright-service:
-    image: ${PLAYWRIGHT_IMAGE:-ghcr.io/firecrawl/playwright-service:latest}
+    image: ${PLAYWRIGHT_IMAGE:-ghcr.io/firecrawl/playwright-service@sha256:227ce3d8059173925a5a0697c63a1e947662cca934a609151651f578774edd5d}
     restart: unless-stopped
     environment:
       PORT: 3000
@@ -126,6 +142,12 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.status<500?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
     cpus: ${PLAYWRIGHT_CPUS:-2.0}
     mem_limit: ${PLAYWRIGHT_MEM:-4g}
     tmpfs:
@@ -137,7 +159,7 @@ services:
         max-file: "3"
 
   searxng:
-    image: ${SEARXNG_IMAGE:-searxng/searxng:latest}
+    image: ${SEARXNG_IMAGE:-searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581}
     restart: unless-stopped
     environment:
       SEARXNG_BASE_URL: http://searxng:8080/
@@ -152,6 +174,12 @@ services:
       - "${SEARXNG_BIND_ADDR:-127.0.0.1}:${SEARXNG_PORT:-8080}:8080"
     networks:
       - backend
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8080/healthz',timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
     cap_drop:
       - ALL
     cap_add:
@@ -165,14 +193,19 @@ services:
         max-file: "2"
 
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     restart: unless-stopped
     command: redis-server --bind 0.0.0.0
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     networks:
       - backend
 
   rabbitmq:
-    image: rabbitmq:3-management
+    image: rabbitmq:3-management@sha256:e582c0bc7766f3342496d8485efb5a1df782b5ce3886ad017e2eaae442311f69
     restart: unless-stopped
     command: rabbitmq-server
     healthcheck:
@@ -185,7 +218,7 @@ services:
       - backend
 
   nuq-postgres:
-    image: ${NUQ_POSTGRES_IMAGE:-ghcr.io/firecrawl/nuq-postgres:latest}
+    image: ${NUQ_POSTGRES_IMAGE:-ghcr.io/firecrawl/nuq-postgres@sha256:c2e33ff3b8d462800132cb4d9d00ea0069fb046784a85b471293931386b35fc5}
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}

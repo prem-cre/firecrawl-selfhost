@@ -5,7 +5,7 @@ Every request goes to the local stack first. Only when the local result is block
 empty is the same request sent to the Firecrawl cloud API, and the response says which one
 answered in a "_gateway" field. Standard library only.
 """
-import json, os, re, threading, time, urllib.error, urllib.request
+import hmac, json, os, re, threading, time, urllib.error, urllib.request
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -104,6 +104,58 @@ def search_with_fallback(body, local_search, cloud_search, cloud_scrape, budget,
     return res
 
 
+class HttpError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+def parse_body(raw, max_bytes, declared_length=None):
+    if (declared_length if declared_length is not None else len(raw)) > max_bytes:
+        raise HttpError(413, "request body too large")
+    if not raw:
+        return {}
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        raise HttpError(400, "body is not valid JSON")
+    if not isinstance(body, dict):
+        raise HttpError(400, "body must be a JSON object")
+    return body
+
+
+def authorized(headers, key):
+    """Bearer-token check. No key configured means open (localhost-only default)."""
+    if not key:
+        return True
+    return hmac.compare_digest(str(headers.get("Authorization", "")), f"Bearer {key}")
+
+
+class Stats:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.c = {"requests": 0, "local": 0, "cloud_rescued": 0, "cloud_skipped": 0, "cloud_failed": 0}
+        self.reasons = {}
+
+    def record(self, path, g):
+        with self.lock:
+            self.c["requests"] += 1
+            if g.get("source") == "cloud":
+                self.c["cloud_rescued"] += 1
+            elif g.get("skipped"):
+                self.c["cloud_skipped"] += 1
+            elif g.get("cloud_failed"):
+                self.c["cloud_failed"] += 1
+            elif not g.get("reason") and g.get("source") == "local":
+                self.c["local"] += 1
+            if g.get("reason"):
+                self.reasons[g["reason"]] = self.reasons.get(g["reason"], 0) + 1
+
+    def snapshot(self):
+        with self.lock:
+            return {**self.c, "reasons": dict(self.reasons)}
+
+
 def retry_after_seconds(body):
     m = re.search(r"retry after (\d+)", str(body.get("error", "")), re.I)
     return min(int(m.group(1)), 20) if m else 10
@@ -168,6 +220,9 @@ CLOUD_KEY = os.environ.get("FIRECRAWL_CLOUD_API_KEY", "")
 CLOUD_ON = os.environ.get("CLOUD_FALLBACK", "true").lower() == "true" and bool(CLOUD_KEY)
 MIN_WORDS = int(os.environ.get("MIN_WORDS", "40"))
 PACER = Pacer(int(os.environ.get("CLOUD_RATE_PER_MIN", "8")))
+API_KEY = os.environ.get("GATEWAY_API_KEY", "")
+MAX_BODY = int(os.environ.get("MAX_BODY_BYTES", "1000000"))
+STATS = Stats()
 BUDGET = Budget(int(os.environ.get("CLOUD_DAILY_LIMIT", "100")))
 
 
@@ -190,17 +245,38 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code); self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
 
+    def _guard(self, fn):
+        try:
+            if not (self.command == "GET" and self.path == "/health") and not authorized(self.headers, API_KEY):
+                raise HttpError(401, "missing or wrong bearer key")
+            fn()
+        except HttpError as e:
+            self._send(e.code, {"success": False, "error": e.message})
+        except Exception as e:  # never drop the connection without an answer
+            print(f"ERROR {self.command} {self.path}: {type(e).__name__}: {e}", flush=True)
+            self._send(502, {"success": False, "error": "gateway error"})
+
     def do_GET(self):
+        self._guard(self._get)
+
+    def do_POST(self):
+        self._guard(self._post)
+
+    def _get(self):
         if self.path == "/health":
-            return self._send(200, {"ok": True, "cloud_fallback": CLOUD_ON, "cloud_used_today": BUDGET.used, "cloud_daily_limit": BUDGET.limit})
+            return self._send(200, {"ok": True, "cloud_fallback": CLOUD_ON, "cloud_used_today": BUDGET.used,
+                                    "cloud_daily_limit": BUDGET.limit, "auth": bool(API_KEY), "stats": STATS.snapshot()})
         try:  # passthrough, e.g. crawl status
             with urllib.request.urlopen(LOCAL_URL + self.path, timeout=60) as r:
                 self._send(r.status, json.load(r))
         except urllib.error.HTTPError as e:
             self._send(e.code, {"success": False, "error": f"HTTP {e.code}"})
 
-    def do_POST(self):
-        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0)) or 0) or b"{}")
+    def _post(self):
+        declared = int(self.headers.get("Content-Length", 0) or 0)
+        if declared > MAX_BODY:
+            raise HttpError(413, "request body too large")
+        body = parse_body(self.rfile.read(declared), MAX_BODY)
         t0 = time.time()
         if self.path == "/v2/scrape":
             res = scrape_with_fallback(body, local_call("/v2/scrape"), cloud_call("/v2/scrape"), BUDGET, MIN_WORDS)
@@ -210,6 +286,7 @@ class Handler(BaseHTTPRequestHandler):
             http, res = _post(LOCAL_URL + self.path, body, {}, 150)
             return self._send(http, res)
         g = res.get("_gateway", {})
+        STATS.record(self.path, g)
         print(f"{self.path} {body.get('url') or body.get('query')} -> {g.get('source')} {g.get('reason', '')} {g.get('skipped', '')} {time.time() - t0:.1f}s", flush=True)
         self._send(200, res)
 
@@ -218,5 +295,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"gateway on :3003 local={LOCAL_URL} cloud_fallback={CLOUD_ON} daily_limit={BUDGET.limit}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", 3003), Handler).serve_forever()
+    port = int(os.environ.get("PORT", "3003"))
+    print(f"gateway on :{port} local={LOCAL_URL} cloud_fallback={CLOUD_ON} auth={bool(API_KEY)} daily_limit={BUDGET.limit}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", port), Handler).serve_forever()
